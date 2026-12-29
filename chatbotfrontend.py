@@ -1,6 +1,7 @@
 
 
 
+
 import streamlit as st
 from chatbotbackend import chatBot, retrieve_all_threads
 from langchain_core.messages import HumanMessage
@@ -59,11 +60,13 @@ def load_conversation(thread_id):
             role = "assistant"
 
         else:
+            # Ignore ToolMessage
             continue
 
         content = extract_text(msg.content)
 
-        if content:
+        # Ignore empty and intermediate tool-call messages
+        if content and not getattr(msg, "tool_calls", []):
             messages.append({
                 "role": role,
                 "content": content
@@ -76,7 +79,8 @@ def load_conversation(thread_id):
 
 st.set_page_config(
     page_title="My AI Chatbot",
-    page_icon="🤖"
+    page_icon="🤖",
+    layout="centered"
 )
 
 st.title("🤖 My AI Chatbot")
@@ -99,19 +103,6 @@ if "chat_titles" not in st.session_state:
 
 
 add_threadId(st.session_state.thread_id)
-
-
-# ---------------- Chat Input & Title Generation ----------------
-
-prompt = st.chat_input("Type your message...")
-
-if prompt:
-
-    current_thread = st.session_state.thread_id
-
-    # Generate title only once for each conversation
-    if current_thread not in st.session_state.chat_titles:
-        st.session_state.chat_titles[current_thread] = generate_title(prompt)
 
 
 # ---------------- Sidebar ----------------
@@ -167,9 +158,20 @@ for message in st.session_state.messages:
         st.markdown(message["content"])
 
 
+# ---------------- Chat Input ----------------
+
+prompt = st.chat_input("Type your message...")
+
+
 # ---------------- Process User Prompt ----------------
 
 if prompt:
+
+    current_thread = st.session_state.thread_id
+
+    # Generate title only once
+    if current_thread not in st.session_state.chat_titles:
+        st.session_state.chat_titles[current_thread] = generate_title(prompt)
 
     # Display user message
     with st.chat_message("user"):
@@ -184,7 +186,7 @@ if prompt:
     # LangGraph configuration
     config = {
         "configurable": {
-            "thread_id": st.session_state.thread_id
+            "thread_id": current_thread
         }
     }
 
@@ -196,35 +198,93 @@ if prompt:
 
         try:
 
-            for chunk in chatBot.stream(
-                {
-                    "messages": [
-                        HumanMessage(content=prompt)
-                    ]
-                },
-                config=config,
-                stream_mode="messages"
-            ):
+            with st.status(
+                "Thinking...",
+                expanded=True
+            ) as status:
 
-                message_chunk, metadata = chunk
+                for chunk in chatBot.stream(
+                    {
+                        "messages": [
+                            HumanMessage(content=prompt)
+                        ]
+                    },
+                    config=config,
+                    stream_mode="messages"
+                ):
 
-                content = extract_text(message_chunk.content)
+                    message_chunk, metadata = chunk
 
-                if content:
+                    node = metadata.get("langgraph_node")
 
-                    ai_response += content
+                    # ---------------- Tool Node ----------------
 
-                    response_placeholder.markdown(
-                        ai_response + "▌"
-                    )
+                    if node == "tools":
 
-            response_placeholder.markdown(ai_response)
+                        tool_name = getattr(
+                            message_chunk,
+                            "name",
+                            None
+                        )
+
+                        if tool_name:
+                            status.write(
+                                f"🔧 Executing tool: {tool_name}"
+                            )
+
+                        continue
+
+                    # ---------------- Chat Node ----------------
+
+                    if node != "chat_node":
+                        continue
+
+                    # Ignore tool-call messages
+                    if getattr(message_chunk, "tool_calls", []):
+                        for tool_call in message_chunk.tool_calls:
+
+                            status.write(
+                                f"🔧 Calling tool: {tool_call['name']}"
+                            )
+
+                        continue
+
+                    # Extract response text
+                    content = extract_text(message_chunk.content)
+
+                    if content:
+
+                        status.update(
+                            label="Generating response...",
+                            state="running"
+                        )
+
+                        ai_response += content
+
+                        response_placeholder.markdown(
+                            ai_response + "▌"
+                        )
+
+                # Final response
+                response_placeholder.markdown(ai_response)
+
+                status.update(
+                    label="Response generated successfully!",
+                    state="complete",
+                    expanded=False
+                )
 
             # Save assistant response
-            st.session_state.messages.append({
-                "role": "assistant",
-                "content": ai_response
-            })
+            if ai_response.strip():
+
+                st.session_state.messages.append({
+                    "role": "assistant",
+                    "content": ai_response
+                })
+
+            else:
+                st.warning("The chatbot did not generate a response.")
 
         except Exception as e:
+
             st.error(f"Something went wrong: {e}")
