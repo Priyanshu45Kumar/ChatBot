@@ -2,34 +2,88 @@
 
 
 
+
 import streamlit as st
-from chatbotbackend import chatBot, retrieve_all_threads
-from langchain_core.messages import HumanMessage
+import asyncio
+import threading
+import queue
 import uuid
 
+import chatbotbackend as backend
 
-# ---------------- Utility Functions ----------------
+from langchain_core.messages import HumanMessage
+
+
+# =====================================================
+# 1. Persistent Async Event Loop
+# =====================================================
+
+class AsyncRuntime:
+
+    def __init__(self):
+        self.loop = asyncio.new_event_loop()
+
+        self.thread = threading.Thread(
+            target=self._run_loop,
+            daemon=True
+        )
+
+        self.thread.start()
+
+    def _run_loop(self):
+        asyncio.set_event_loop(self.loop)
+        self.loop.run_forever()
+
+    def run(self, coroutine):
+        future = asyncio.run_coroutine_threadsafe(
+            coroutine,
+            self.loop
+        )
+
+        return future.result()
+
+
+@st.cache_resource
+def get_runtime():
+    runtime = AsyncRuntime()
+
+    # Initialize backend on the persistent event loop
+    runtime.run(backend.initialize_chatbot())
+
+    return runtime
+
+
+runtime = get_runtime()
+
+
+# =====================================================
+# 2. Utility Functions
+# =====================================================
 
 def add_threadId(thread_id):
+
     if thread_id not in st.session_state.chat_threads:
         st.session_state.chat_threads.append(thread_id)
 
 
 def extract_text(content):
+
     if isinstance(content, str):
         return content
 
     if isinstance(content, list):
         return "".join(
-            block["text"]
+            block.get("text", "")
             for block in content
-            if isinstance(block, dict) and block.get("type") == "text"
+            if isinstance(block, dict)
+            and block.get("type") == "text"
         )
 
     return ""
 
 
 def generate_title(message):
+
     title = message.strip().replace("\n", " ")
 
     if len(title) > 30:
@@ -38,16 +92,15 @@ def generate_title(message):
     return title
 
 
+# =====================================================
+# 3. Conversation Functions
+# =====================================================
+
 def load_conversation(thread_id):
-    config = {
-        "configurable": {
-            "thread_id": thread_id
-        }
-    }
 
-    state = chatBot.get_state(config)
-
-    graph_messages = state.values.get("messages", [])
+    graph_messages = runtime.run(
+        backend.load_conversation(thread_id)
+    )
 
     messages = []
 
@@ -65,7 +118,7 @@ def load_conversation(thread_id):
 
         content = extract_text(msg.content)
 
-        # Ignore empty and intermediate tool-call messages
+        # Ignore intermediate tool-call messages
         if content and not getattr(msg, "tool_calls", []):
             messages.append({
                 "role": role,
@@ -75,7 +128,99 @@ def load_conversation(thread_id):
     return messages
 
 
-# ---------------- Page Configuration ----------------
+def delete_conversation(thread_id):
+
+    runtime.run(
+        backend.delete_thread(thread_id)
+    )
+
+
+# =====================================================
+# 4. Async Streaming Function
+# =====================================================
+
+async def stream_response(prompt, config, output_queue):
+
+    try:
+
+        async for chunk in backend.chatBot.astream(
+            {
+                "messages": [
+                    HumanMessage(content=prompt)
+                ]
+            },
+            config=config,
+            stream_mode="messages"
+        ):
+
+            message_chunk, metadata = chunk
+
+            node = metadata.get("langgraph_node")
+
+            # Tool execution
+            if node == "tools":
+
+                tool_name = getattr(
+                    message_chunk,
+                    "name",
+                    None
+                )
+
+                if tool_name:
+                    output_queue.put((
+                        "status",
+                        f"🔧 Executing tool: {tool_name}"
+                    ))
+
+                continue
+
+            if node != "chat_node":
+                continue
+
+            # Tool calls
+            tool_calls = getattr(
+                message_chunk,
+                "tool_calls",
+                []
+            )
+
+            for tool_call in tool_calls:
+
+                tool_name = tool_call.get("name")
+
+                if tool_name:
+                    output_queue.put((
+                        "status",
+                        f"🔧 Calling tool: {tool_name}"
+                    ))
+
+            # Normal response content
+            content = extract_text(message_chunk.content)
+
+            if content:
+                output_queue.put((
+                    "text",
+                    content
+                ))
+
+    except Exception as e:
+
+        output_queue.put((
+            "error",
+            str(e)
+        ))
+
+    finally:
+
+        output_queue.put((
+            "done",
+            None
+        ))
+
+
+# =====================================================
+# 5. Page Configuration
+# =====================================================
 
 st.set_page_config(
     page_title="My AI Chatbot",
@@ -87,7 +232,9 @@ st.title("🤖 My AI Chatbot")
 st.caption("Powered by LangGraph")
 
 
-# ---------------- Session State ----------------
+# =====================================================
+# 6. Session State
+# =====================================================
 
 if "thread_id" not in st.session_state:
     st.session_state.thread_id = str(uuid.uuid4())
@@ -96,26 +243,41 @@ if "messages" not in st.session_state:
     st.session_state.messages = []
 
 if "chat_threads" not in st.session_state:
-    st.session_state.chat_threads = retrieve_all_threads()
+    st.session_state.chat_threads = runtime.run(
+        backend.retrieve_all_threads()
+    )
 
 if "chat_titles" not in st.session_state:
     st.session_state.chat_titles = {}
 
+    # Restore conversation titles from SQLite
+    for thread_id in st.session_state.chat_threads:
+        st.session_state.chat_titles[thread_id] = runtime.run(
+            backend.get_thread_title(thread_id)
+        )
+
+if "pending_delete" not in st.session_state:
+    st.session_state.pending_delete = None
 
 add_threadId(st.session_state.thread_id)
 
-
-# ---------------- Sidebar ----------------
+# =====================================================
+# 7. Sidebar
+# =====================================================
 
 with st.sidebar:
 
     st.header("Chat Settings")
 
     # New Chat
-    if st.button("➕ New Chat", use_container_width=True):
+    if st.button(
+        "➕ New Chat",
+        use_container_width=True
+    ):
 
         st.session_state.thread_id = str(uuid.uuid4())
         st.session_state.messages = []
+        st.session_state.pending_delete = None
 
         add_threadId(st.session_state.thread_id)
 
@@ -125,32 +287,138 @@ with st.sidebar:
 
     st.header("My Conversations")
 
-    # Display saved conversations
-    for thread_id in reversed(st.session_state.chat_threads):
+    # Display conversations
+    for thread_id in reversed(
+        st.session_state.chat_threads
+    ):
 
         title = st.session_state.chat_titles.get(
             thread_id,
             "New Chat"
         )
 
-        if st.button(
-            f"💬 {title}",
-            key=f"thread_{thread_id}",
-            use_container_width=True
-        ):
+        col1, col2 = st.columns([5, 1])
 
-            st.session_state.thread_id = thread_id
+        # Open conversation
+        with col1:
 
-            try:
-                st.session_state.messages = load_conversation(thread_id)
+            if st.button(
+                f"💬 {title}",
+                key=f"thread_{thread_id}",
+                use_container_width=True
+            ):
 
-            except Exception as e:
-                st.error(f"Unable to load conversation: {e}")
+                st.session_state.thread_id = thread_id
+                st.session_state.pending_delete = None
 
-            st.rerun()
+                try:
+                    st.session_state.messages = (
+                        load_conversation(thread_id)
+                    )
+
+                except Exception as e:
+                    st.error(
+                        f"Unable to load conversation: {e}"
+                    )
+
+                st.rerun()
+
+        # Delete button
+        with col2:
+
+            if st.button(
+                "🗑️",
+                key=f"delete_{thread_id}",
+                help="Delete this conversation"
+            ):
+
+                st.session_state.pending_delete = thread_id
+                st.rerun()
 
 
-# ---------------- Display Previous Messages ----------------
+    # =================================================
+    # 8. Delete Confirmation
+    # =================================================
+
+    if st.session_state.pending_delete:
+
+        delete_id = st.session_state.pending_delete
+
+        delete_title = st.session_state.chat_titles.get(
+            delete_id,
+            "New Chat"
+        )
+
+        st.divider()
+
+        st.warning(
+            f"Are you sure you want to delete '{delete_title}'?"
+        )
+
+        col1, col2 = st.columns(2)
+
+        with col1:
+
+            if st.button(
+                "Cancel",
+                use_container_width=True
+            ):
+
+                st.session_state.pending_delete = None
+                st.rerun()
+
+        with col2:
+
+            if st.button(
+                "Delete",
+                type="primary",
+                use_container_width=True
+            ):
+
+                try:
+
+                    delete_conversation(delete_id)
+
+                    if delete_id in st.session_state.chat_threads:
+                        st.session_state.chat_threads.remove(
+                            delete_id
+                        )
+
+                    st.session_state.chat_titles.pop(
+                        delete_id,
+                        None
+                    )
+
+                    if st.session_state.thread_id == delete_id:
+
+                        st.session_state.thread_id = str(
+                            uuid.uuid4()
+                        )
+
+                        st.session_state.messages = []
+
+                        add_threadId(
+                            st.session_state.thread_id
+                        )
+
+                    st.session_state.pending_delete = None
+
+                    st.success(
+                        "Conversation deleted successfully!"
+                    )
+
+                    st.rerun()
+
+                except Exception as e:
+
+                    st.error(
+                        f"Unable to delete conversation: {e}"
+                    )
+
+
+# =====================================================
+# 9. Display Previous Messages
+# =====================================================
 
 for message in st.session_state.messages:
 
@@ -158,26 +426,32 @@ for message in st.session_state.messages:
         st.markdown(message["content"])
 
 
-# ---------------- Chat Input ----------------
+# =====================================================
+# 10. Chat Input
+# =====================================================
 
 prompt = st.chat_input("Type your message...")
 
 
-# ---------------- Process User Prompt ----------------
+# =====================================================
+# 11. Process User Prompt
+# =====================================================
 
 if prompt:
 
     current_thread = st.session_state.thread_id
 
-    # Generate title only once
+    # Generate title once
     if current_thread not in st.session_state.chat_titles:
-        st.session_state.chat_titles[current_thread] = generate_title(prompt)
+
+        st.session_state.chat_titles[current_thread] = (
+            generate_title(prompt)
+        )
 
     # Display user message
     with st.chat_message("user"):
         st.markdown(prompt)
 
-    # Save user message
     st.session_state.messages.append({
         "role": "user",
         "content": prompt
@@ -190,11 +464,13 @@ if prompt:
         }
     }
 
-    # Stream AI response
+    # Assistant response
     with st.chat_message("assistant"):
 
         ai_response = ""
         response_placeholder = st.empty()
+
+        output_queue = queue.Queue()
 
         try:
 
@@ -203,70 +479,47 @@ if prompt:
                 expanded=True
             ) as status:
 
-                for chunk in chatBot.stream(
-                    {
-                        "messages": [
-                            HumanMessage(content=prompt)
-                        ]
-                    },
-                    config=config,
-                    stream_mode="messages"
-                ):
+                # Submit streaming coroutine to persistent loop
+                future = asyncio.run_coroutine_threadsafe(
+                    stream_response(
+                        prompt,
+                        config,
+                        output_queue
+                    ),
+                    runtime.loop
+                )
 
-                    message_chunk, metadata = chunk
+                # Read streamed events on Streamlit thread
+                while True:
 
-                    node = metadata.get("langgraph_node")
+                    event_type, data = output_queue.get()
 
-                    # ---------------- Tool Node ----------------
+                    if event_type == "status":
 
-                    if node == "tools":
+                        status.write(data)
 
-                        tool_name = getattr(
-                            message_chunk,
-                            "name",
-                            None
-                        )
+                    elif event_type == "text":
 
-                        if tool_name:
-                            status.write(
-                                f"🔧 Executing tool: {tool_name}"
-                            )
-
-                        continue
-
-                    # ---------------- Chat Node ----------------
-
-                    if node != "chat_node":
-                        continue
-
-                    # Ignore tool-call messages
-                    if getattr(message_chunk, "tool_calls", []):
-                        for tool_call in message_chunk.tool_calls:
-
-                            status.write(
-                                f"🔧 Calling tool: {tool_call['name']}"
-                            )
-
-                        continue
-
-                    # Extract response text
-                    content = extract_text(message_chunk.content)
-
-                    if content:
-
-                        status.update(
-                            label="Generating response...",
-                            state="running"
-                        )
-
-                        ai_response += content
+                        ai_response += data
 
                         response_placeholder.markdown(
                             ai_response + "▌"
                         )
 
-                # Final response
-                response_placeholder.markdown(ai_response)
+                    elif event_type == "error":
+
+                        raise RuntimeError(data)
+
+                    elif event_type == "done":
+
+                        break
+
+                # Check task completion
+                future.result()
+
+                response_placeholder.markdown(
+                    ai_response
+                )
 
                 status.update(
                     label="Response generated successfully!",
@@ -283,8 +536,13 @@ if prompt:
                 })
 
             else:
-                st.warning("The chatbot did not generate a response.")
+
+                st.warning(
+                    "The chatbot did not generate a response."
+                )
 
         except Exception as e:
 
-            st.error(f"Something went wrong: {e}")
+            st.error(
+                f"Something went wrong: {e}"
+            )
